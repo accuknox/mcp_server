@@ -1,7 +1,9 @@
 import asyncio
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 from logging_config import logger
 from shared.utils.api_utils import call_api
@@ -54,6 +56,33 @@ vul_data_map = {
     "5G Security Findings": "5gscan",
     "All Findings": None,
 }
+
+# Finding-dashboard list endpoint differs per environment:
+#   dev            → api/v2/finding-dashboard
+#   others (demo…) → api/v1/finding-dashboard-v2
+FINDING_DASHBOARD_ENDPOINT_DEV = "api/v2/finding-dashboard"
+FINDING_DASHBOARD_ENDPOINT_DEFAULT = "api/v1/finding-dashboard-v2"
+
+
+def _is_dev_env(base_url: Optional[str]) -> bool:
+    """True when the base URL points at a dev environment, e.g.
+    https://cspm.dev.accuknox.com (hostname has a 'dev' label/segment)."""
+    hostname = (urlparse(base_url or "").hostname or "").lower()
+    tokens = re.split(r"[.\-]", hostname)
+    return "dev" in tokens
+
+
+def _finding_dashboard_endpoint(base_url: Optional[str], suffix: str = "") -> str:
+    """Finding-dashboard endpoint for the env, with an optional sub-path
+    (e.g. suffix="funnel" → api/v2/finding-dashboard/funnel on dev,
+    api/v1/finding-dashboard-v2/funnel elsewhere)."""
+    base = (
+        FINDING_DASHBOARD_ENDPOINT_DEV
+        if _is_dev_env(base_url)
+        else FINDING_DASHBOARD_ENDPOINT_DEFAULT
+    )
+    return f"{base}/{suffix.strip('/')}" if suffix else base
+
 
 # Operator suffixes allowed on a stage/filter key that won't appear verbatim in
 # the config's filter_fields (e.g. `vulnerability__cvss_score__gte`).
@@ -245,6 +274,13 @@ async def validate_filters(
 
     for key, dropdown in zip(task_key, results):
         value = extra_filters.get(key)
+        if "error" in dropdown:
+            invalid_filters[key] = {
+                "provided_value": value,
+                "message": "Could not validate this filter: filter-values API failed.",
+                "error": dropdown,
+            }
+            continue
         dropdown_values = set(dropdown.get("results", []))  # simplified
 
         if value not in dropdown_values:
@@ -329,13 +365,22 @@ async def _fetch_findings(
         params["group_by_order"] = "-total"
 
     response = await call_api(
-        "api/v1/finding-dashboard",
+        _finding_dashboard_endpoint(base_url),
         method="GET",
         params=params,
         base_url=base_url,
         token=token,
         include_endpoint=include_endpoint,
     )
+
+    # Surface upstream failures instead of masking them as an empty result
+    # (call_api returns {"error": ..., "details": ...} on HTTP/timeout errors).
+    if isinstance(response, dict) and "error" in response:
+        logger.error(
+            f"finding-dashboard call failed for data_type={data_type}, "
+            f"group_by={group_by}: {response}",
+        )
+        return response
 
     endpoint_info = response.pop("endpoint_info", None) if include_endpoint else None
 
@@ -404,6 +449,13 @@ async def _finding_filter(
         token=token,
         include_endpoint=include_endpoint,
     )
+
+    if isinstance(api_result, dict) and "error" in api_result:
+        logger.error(
+            f"filter-values call failed for data_type={data_type}, "
+            f"filter_field={filter_field}: {api_result}",
+        )
+        return api_result
 
     endpoint_info = api_result.pop("endpoint_info", None) if include_endpoint else None
 
@@ -515,7 +567,7 @@ async def _fetch_finding_funnel(
             params[key] = value
 
     response = await call_api(
-        "api/v1/finding-dashboard-v2/funnel",
+        _finding_dashboard_endpoint(base_url, "funnel"),
         method="GET",
         params=params,
         base_url=base_url,
